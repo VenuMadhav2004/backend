@@ -98,7 +98,7 @@ preprocess = transforms.Compose([transforms.Resize((IMAGE_SIZE,IMAGE_SIZE)),tran
 
 # Gemini
 genai.configure(api_key=GEMINI_API_KEY)
-gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+gemini_model = genai.GenerativeModel("gemini-3.5-flash")
 
 def build_prompt(pc, conf, rl, tl):
     cl = CLINICAL_MAP[pc]

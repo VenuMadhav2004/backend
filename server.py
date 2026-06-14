@@ -1,271 +1,277 @@
 """
-CervixScan AI — FastAPI Backend
-================================
-This server loads the EfficientNet-B0 model (best_cnn.pth) and provides:
-  1. Image classification into 5 cervical cell types
-  2. Confidence-based clinical triage (HIGH / MEDIUM / LOW)
-  3. Risk stratification (3-tier: LOW / MODERATE / HIGH)
-  4. Gemini 1.5 Flash AI report generation
-  5. SQLite screening history logging
+CervixScan AI — FastAPI Backend (Auto-Detect Model)
+=====================================================
+Supports ALL 5 models from the notebook. Automatically detects
+which architecture is inside best_cnn.pth and loads it.
 
-Run:  uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+Run:  python server.py
 """
 
-import os
-import io
-import json
-import uuid
-import datetime
+import os, io, json, uuid, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 import torch
 import torch.nn as nn
-from torchvision.models import efficientnet_b0
+from torchvision.models import (
+    resnet18, vgg16, densenet121, efficientnet_b0,
+)
 from torchvision import transforms
 from PIL import Image
 import google.generativeai as genai
 from sqlalchemy import create_engine, Column, String, Float, Text, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-
 # ═══════════════════════════════════════════════════════════════
-# CONFIGURATION
+# CONFIG
 # ═══════════════════════════════════════════════════════════════
-
-MODEL_PATH = "best_cnn.pth"                    # Your trained model
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY_HERE")
-DATABASE_URL = "sqlite:///./cervixscan.db"
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-IMAGE_SIZE = 96
-CHANNEL_MEAN = [0.575, 0.573, 0.687]
-CHANNEL_STD = [0.217, 0.194, 0.198]
+MODEL_PATH      = "best_cnn.pth"
+GEMINI_API_KEY  = os.getenv("GEMINI_API_KEY", "YOUR_KEY_HERE")
+DATABASE_URL    = "sqlite:///./cervixscan.db"
+DEVICE          = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+IMAGE_SIZE      = 96
+CHANNEL_MEAN    = [0.575, 0.573, 0.687]
+CHANNEL_STD     = [0.217, 0.194, 0.198]
 
 CLASS_NAMES = [
-    "Dyskeratotic",
-    "Koilocytotic",
-    "Metaplastic",
-    "Parabasal",
-    "Superficial-Intermediate",
+    "Dyskeratotic", "Koilocytotic", "Metaplastic",
+    "Parabasal", "Superficial-Intermediate",
 ]
-
-# ── Clinical mapping ──────────────────────────────────────────
-# Maps each cell type to clinical metadata for report generation
 
 CLINICAL_MAP = {
     "Dyskeratotic": {
-        "category": "Abnormal",
-        "risk_level": "HIGH",
-        "risk_score": 3,
+        "category": "Abnormal", "risk_level": "HIGH", "risk_score": 3,
         "clinical_meaning": "Abnormal keratinisation of cervical epithelial cells",
         "hpv_association": "Strong association with high-risk HPV strains",
         "follow_up": ["Colposcopy", "HPV DNA testing", "Cervical biopsy"],
     },
     "Koilocytotic": {
-        "category": "Abnormal",
-        "risk_level": "HIGH",
-        "risk_score": 3,
+        "category": "Abnormal", "risk_level": "HIGH", "risk_score": 3,
         "clinical_meaning": "Direct cytopathic effect of HPV infection",
         "hpv_association": "Direct indicator of active HPV infection",
         "follow_up": ["Colposcopy", "HPV genotyping", "Follow-up Pap in 6 months"],
     },
     "Metaplastic": {
-        "category": "Normal",
-        "risk_level": "LOW",
-        "risk_score": 1,
+        "category": "Normal", "risk_level": "LOW", "risk_score": 1,
         "clinical_meaning": "Normal squamous metaplasia in transformation zone",
         "hpv_association": "No direct association",
         "follow_up": ["Routine screening in 3 years"],
     },
     "Parabasal": {
-        "category": "Abnormal",
-        "risk_level": "MODERATE",
-        "risk_score": 2,
+        "category": "Abnormal", "risk_level": "MODERATE", "risk_score": 2,
         "clinical_meaning": "Presence of immature epithelial cells",
         "hpv_association": "Indirect association; may indicate atrophy or dysplasia",
         "follow_up": ["Repeat Pap smear in 6-12 months", "Hormonal evaluation"],
     },
     "Superficial-Intermediate": {
-        "category": "Normal",
-        "risk_level": "LOW",
-        "risk_score": 1,
+        "category": "Normal", "risk_level": "LOW", "risk_score": 1,
         "clinical_meaning": "Healthy mature squamous epithelial cells",
         "hpv_association": "No association",
         "follow_up": ["Routine screening in 3 years"],
     },
 }
 
-# ── Confidence triage thresholds ──────────────────────────────
-TRIAGE_HIGH = 0.90      # ≥90% → auto-generate report
-TRIAGE_MEDIUM = 0.75    # 75-90% → flag for clinical review
-                        # <75% → low confidence, suggest re-upload
-
+TRIAGE_HIGH   = 0.90
+TRIAGE_MEDIUM = 0.75
 
 # ═══════════════════════════════════════════════════════════════
-# DATABASE SETUP
+# DATABASE
 # ═══════════════════════════════════════════════════════════════
-
-engine = create_engine(DATABASE_URL, echo=False)
-Base = declarative_base()
+engine  = create_engine(DATABASE_URL, echo=False)
+Base    = declarative_base()
 Session = sessionmaker(bind=engine)
-
 
 class ScreeningRecord(Base):
     __tablename__ = "screenings"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    id              = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     predicted_class = Column(String, nullable=False)
-    confidence = Column(Float, nullable=False)
-    risk_level = Column(String, nullable=False)
-    triage_level = Column(String, nullable=False)
-    category = Column(String, nullable=False)
-    probabilities = Column(Text)          # JSON string
-    gemini_report = Column(Text)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow)
-
+    confidence      = Column(Float, nullable=False)
+    risk_level      = Column(String, nullable=False)
+    triage_level    = Column(String, nullable=False)
+    category        = Column(String, nullable=False)
+    probabilities   = Column(Text)
+    gemini_report   = Column(Text)
+    timestamp       = Column(DateTime, default=datetime.datetime.utcnow)
 
 Base.metadata.create_all(engine)
 
-
 # ═══════════════════════════════════════════════════════════════
-# MODEL LOADING
+# ALL 5 MODEL ARCHITECTURES (exact copy from your notebook)
 # ═══════════════════════════════════════════════════════════════
 
-class EfficientNetB0Model(nn.Module):
-    """Same architecture used during training — must match exactly."""
+class ScratchCNN(nn.Module):
     def __init__(self, num_classes=5):
         super().__init__()
-        self.backbone = efficientnet_b0(weights=None)  # no download needed
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Dropout(0.20),
+            nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Dropout(0.30),
+            nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+            nn.MaxPool2d(2),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(128 * 12 * 12, 256), nn.ReLU(), nn.Dropout(0.50),
+            nn.Linear(256, num_classes),
+        )
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+
+class ResNet18Model(nn.Module):
+    def __init__(self, num_classes=5):
+        super().__init__()
+        self.backbone = resnet18(weights=None)
+        in_feat = self.backbone.fc.in_features
+        self.backbone.fc = nn.Sequential(
+            nn.Dropout(0.5),
+            nn.Linear(in_feat, num_classes),
+        )
+    def forward(self, x):
+        return self.backbone(x)
+
+
+class VGG16Model(nn.Module):
+    def __init__(self, num_classes=5):
+        super().__init__()
+        self.backbone = vgg16(weights=None)
+        self.backbone.classifier = nn.Sequential(
+            nn.Linear(512 * 3 * 3, 512),
+            nn.ReLU(), nn.Dropout(0.5),
+            nn.Linear(512, 256),
+            nn.ReLU(), nn.Dropout(0.3),
+            nn.Linear(256, num_classes),
+        )
+        self.backbone.avgpool = nn.AdaptiveAvgPool2d((3, 3))
+    def forward(self, x):
+        return self.backbone(x)
+
+
+class DenseNet121Model(nn.Module):
+    def __init__(self, num_classes=5):
+        super().__init__()
+        self.backbone = densenet121(weights=None)
+        in_feat = self.backbone.classifier.in_features
+        self.backbone.classifier = nn.Sequential(
+            nn.Dropout(0.4),
+            nn.Linear(in_feat, num_classes),
+        )
+    def forward(self, x):
+        return self.backbone(x)
+
+
+class EfficientNetB0Model(nn.Module):
+    def __init__(self, num_classes=5):
+        super().__init__()
+        self.backbone = efficientnet_b0(weights=None)
         in_feat = self.backbone.classifier[1].in_features
         self.backbone.classifier = nn.Sequential(
             nn.Dropout(0.4),
             nn.Linear(in_feat, num_classes),
         )
-
     def forward(self, x):
         return self.backbone(x)
 
 
+# ═══════════════════════════════════════════════════════════════
+# AUTO-DETECT MODEL FROM .pth FILE
+# ═══════════════════════════════════════════════════════════════
+
 def load_model():
-    """Load the trained EfficientNet-B0 model from best_cnn.pth."""
-    model = EfficientNetB0Model(num_classes=5)
+    """Auto-detect which of the 5 architectures is in best_cnn.pth"""
     state_dict = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=True)
+    keys = list(state_dict.keys())
+    first_key = keys[0]
+
+    # Detect by inspecting state_dict key patterns
+    if any("denseblock" in k for k in keys):
+        print(">>> Detected: DenseNet-121")
+        model = DenseNet121Model(num_classes=5)
+    elif any("backbone.classifier.1" in k for k in keys) and "backbone.features.0.0.weight" in keys:
+        print(">>> Detected: EfficientNet-B0")
+        model = EfficientNetB0Model(num_classes=5)
+    elif first_key.startswith("backbone.") and any("backbone.fc" in k for k in keys):
+        print(">>> Detected: ResNet-18")
+        model = ResNet18Model(num_classes=5)
+    elif any("backbone.classifier.0.weight" in k for k in keys) and any("backbone.features.0.weight" in k for k in keys):
+        print(">>> Detected: VGG-16")
+        model = VGG16Model(num_classes=5)
+    elif first_key.startswith("features."):
+        print(">>> Detected: Scratch CNN")
+        model = ScratchCNN(num_classes=5)
+    else:
+        raise RuntimeError(
+            f"Cannot detect model architecture. First key: {first_key}\n"
+            f"Make sure best_cnn.pth is from your Kaggle notebook."
+        )
+
     model.load_state_dict(state_dict)
     model.to(DEVICE)
     model.eval()
-    print(f"Model loaded from {MODEL_PATH} on {DEVICE}")
+    print(f">>> Model loaded successfully on {DEVICE}")
     return model
 
 
-# ── Preprocessing (must match training) ───────────────────────
+# ═══════════════════════════════════════════════════════════════
+# PREPROCESSING (must match training)
+# ═══════════════════════════════════════════════════════════════
+
 preprocess = transforms.Compose([
     transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
     transforms.ToTensor(),
     transforms.Normalize(mean=CHANNEL_MEAN, std=CHANNEL_STD),
 ])
 
-
 # ═══════════════════════════════════════════════════════════════
-# GEMINI AI REPORT GENERATION
+# GEMINI REPORT GENERATION
 # ═══════════════════════════════════════════════════════════════
 
 genai.configure(api_key=GEMINI_API_KEY)
-gemini_model = genai.GenerativeModel("gemini-3.5-flash")
+gemini_model = genai.GenerativeModel("gemini-1.5-flash")
 
 
-def build_gemini_prompt(predicted_class: str, confidence: float,
-                        risk_level: str, triage_level: str) -> str:
-    """
-    Structured prompt engineering for clinical report generation.
-
-    The prompt is designed with 4 sections:
-      1. CONTEXT — who the AI is and what the prediction was
-      2. CLINICAL DATA — structured medical facts about the cell type
-      3. OUTPUT FORMAT — exactly what sections the report must contain
-      4. CONSTRAINTS — safety guardrails (not a diagnosis, etc.)
-    """
+def build_prompt(predicted_class, confidence, risk_level, triage_level):
     clinical = CLINICAL_MAP[predicted_class]
 
-    # ── Abnormal cell prompt ──
     if clinical["category"] == "Abnormal":
-        prompt = f"""You are CervixScan AI, a clinical decision support system for cervical cancer screening.
+        return f"""You are CervixScan AI, a clinical decision support system for cervical cancer screening.
 
-CONTEXT:
-- A cervical cell image was analysed by an EfficientNet-B0 deep learning model
-- Predicted cell type: {predicted_class}
-- Confidence: {confidence:.1%}
-- Risk level: {risk_level}
-- Triage level: {triage_level}
-- Category: ABNORMAL
+PREDICTION: {predicted_class} | Confidence: {confidence:.1%} | Risk: {risk_level} | Triage: {triage_level}
+CATEGORY: ABNORMAL
+CLINICAL MEANING: {clinical['clinical_meaning']}
+HPV ASSOCIATION: {clinical['hpv_association']}
+FOLLOW-UP: {', '.join(clinical['follow_up'])}
 
-CLINICAL DATA:
-- Clinical meaning: {clinical['clinical_meaning']}
-- HPV association: {clinical['hpv_association']}
-- Recommended follow-up: {', '.join(clinical['follow_up'])}
+Generate a structured medical report with these sections:
+1. **Screening Result Summary** — predicted cell type, confidence, abnormal finding
+2. **Clinical Significance** — what {predicted_class} cells indicate in patient-friendly language
+3. **Recommended Actions** — specific follow-up tests with brief explanations
+4. **Symptoms to Monitor** — 3-5 symptoms to watch for
+5. **Important Notice** — AI screening tool disclaimer, consult healthcare professional
 
-Generate a structured medical report with these EXACT sections:
-
-1. **Screening Result Summary** — State the predicted cell type, confidence, and that this is an ABNORMAL finding requiring attention.
-
-2. **Clinical Significance** — Explain what {predicted_class} cells indicate in simple, patient-friendly language. Mention the HPV association.
-
-3. **Recommended Actions** — List the specific follow-up tests ({', '.join(clinical['follow_up'])}) with a brief explanation of each test and why it's needed.
-
-4. **Symptoms to Monitor** — List 3-5 symptoms the patient should watch for and report immediately.
-
-5. **Important Notice** — State that this is an AI-assisted screening tool for informational purposes only and does not constitute a medical diagnosis. Advise consulting a qualified healthcare professional.
-
-CONSTRAINTS:
-- Use empathetic, reassuring but clear language
-- Do not minimise the finding — be honest about the abnormality
-- Keep the total report under 350 words
-- Do not use overly technical medical jargon
-- Include a gentle note that early detection greatly improves outcomes"""
-
-    # ── Normal cell prompt ──
+Use empathetic, clear language. Keep under 350 words. Mention early detection improves outcomes."""
     else:
-        prompt = f"""You are CervixScan AI, a clinical decision support system for cervical cancer screening.
+        return f"""You are CervixScan AI, a clinical decision support system for cervical cancer screening.
 
-CONTEXT:
-- A cervical cell image was analysed by an EfficientNet-B0 deep learning model
-- Predicted cell type: {predicted_class}
-- Confidence: {confidence:.1%}
-- Risk level: {risk_level}
-- Triage level: {triage_level}
-- Category: NORMAL
+PREDICTION: {predicted_class} | Confidence: {confidence:.1%} | Risk: {risk_level} | Triage: {triage_level}
+CATEGORY: NORMAL
+CLINICAL MEANING: {clinical['clinical_meaning']}
 
-CLINICAL DATA:
-- Clinical meaning: {clinical['clinical_meaning']}
-- HPV association: {clinical['hpv_association']}
-- Recommendation: {clinical['follow_up'][0]}
+Generate a structured medical report with these sections:
+1. **Screening Result Summary** — predicted cell type, confidence, normal finding
+2. **What This Means** — explain in reassuring language
+3. **Routine Screening Schedule** — recommend regular Pap smear screening
+4. **Preventive Health Tips** — 3-4 cervical health tips
+5. **Important Notice** — AI screening tool disclaimer
 
-Generate a structured medical report with these EXACT sections:
-
-1. **Screening Result Summary** — State the predicted cell type, confidence, and that this is a NORMAL finding.
-
-2. **What This Means** — Explain what {predicted_class} cells are in simple, reassuring language.
-
-3. **Routine Screening Schedule** — Recommend continuing regular Pap smear screening (every 3 years for ages 21-65, or as advised by their doctor).
-
-4. **Preventive Health Tips** — Provide 3-4 actionable cervical health tips (HPV vaccination, regular check-ups, healthy lifestyle).
-
-5. **Important Notice** — State that this is an AI-assisted screening tool for informational purposes only. Advise maintaining regular check-ups.
-
-CONSTRAINTS:
-- Use warm, reassuring language
-- Keep the total report under 250 words
-- Be positive but remind about the importance of continued screening"""
-
-    return prompt
+Use warm, reassuring language. Keep under 250 words."""
 
 
-async def generate_report(predicted_class: str, confidence: float,
-                          risk_level: str, triage_level: str) -> str:
-    """Generate a clinical report using Gemini 1.5 Flash."""
+async def generate_report(predicted_class, confidence, risk_level, triage_level):
     try:
-        prompt = build_gemini_prompt(predicted_class, confidence,
-                                     risk_level, triage_level)
+        prompt = build_prompt(predicted_class, confidence, risk_level, triage_level)
         response = gemini_model.generate_content(prompt)
         return response.text
     except Exception as e:
@@ -273,54 +279,36 @@ async def generate_report(predicted_class: str, confidence: float,
             f"**Screening Result**: {predicted_class} "
             f"(Confidence: {confidence:.1%}, Risk: {risk_level})\n\n"
             f"AI report generation temporarily unavailable. "
-            f"Please consult a healthcare professional for interpretation.\n\n"
-            f"Error: {str(e)}"
+            f"Please consult a healthcare professional.\n\nError: {str(e)}"
         )
 
 
 # ═══════════════════════════════════════════════════════════════
-# INFERENCE FUNCTION
+# INFERENCE
 # ═══════════════════════════════════════════════════════════════
 
-def classify_image(model, image: Image.Image) -> dict:
-    """
-    Run inference on a single cervical cell image.
-
-    Returns:
-        dict with keys: predicted_class, confidence, probabilities,
-                        risk_level, risk_score, category, triage_level
-    """
-    # Preprocess
+def classify_image(model, image):
     img_tensor = preprocess(image.convert("RGB")).unsqueeze(0).to(DEVICE)
-
-    # Inference
     with torch.no_grad():
         logits = model(img_tensor)
         probs = torch.softmax(logits, dim=1).squeeze().cpu().numpy()
 
-    # Prediction
     pred_idx = probs.argmax()
     predicted_class = CLASS_NAMES[pred_idx]
     confidence = float(probs[pred_idx])
-
-    # Clinical mapping
     clinical = CLINICAL_MAP[predicted_class]
 
-    # Confidence-based triage
     if confidence >= TRIAGE_HIGH:
-        triage_level = "HIGH_CONFIDENCE"
-        triage_action = "Auto-generate report"
+        triage_level, triage_action = "HIGH_CONFIDENCE", "Auto-generate report"
     elif confidence >= TRIAGE_MEDIUM:
-        triage_level = "MEDIUM_CONFIDENCE"
-        triage_action = "Flag for clinical review"
+        triage_level, triage_action = "MEDIUM_CONFIDENCE", "Flag for clinical review"
     else:
-        triage_level = "LOW_CONFIDENCE"
-        triage_action = "Suggest re-upload or manual review"
+        triage_level, triage_action = "LOW_CONFIDENCE", "Suggest re-upload"
 
     return {
         "predicted_class": predicted_class,
         "confidence": confidence,
-        "probabilities": {name: float(p) for name, p in zip(CLASS_NAMES, probs)},
+        "probabilities": {n: float(p) for n, p in zip(CLASS_NAMES, probs)},
         "category": clinical["category"],
         "risk_level": clinical["risk_level"],
         "risk_score": clinical["risk_score"],
@@ -334,21 +322,10 @@ def classify_image(model, image: Image.Image) -> dict:
 # FASTAPI APP
 # ═══════════════════════════════════════════════════════════════
 
-app = FastAPI(
-    title="CervixScan AI",
-    description="LLM-Augmented Cervical Cancer Screening API",
-    version="2.0.0",
-)
+app = FastAPI(title="CervixScan AI", version="2.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+                   allow_methods=["*"], allow_headers=["*"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Load model at startup
 model = None
 
 @app.on_event("startup")
@@ -364,42 +341,24 @@ async def health():
 
 @app.post("/api/predict")
 async def predict(file: UploadFile = File(...)):
-    """
-    Main prediction endpoint.
-
-    Accepts: multipart/form-data with 'file' (image)
-    Returns: classification, confidence, risk, triage, and Gemini report
-    """
-    # Validate file type
     if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(400, "Please upload an image file (JPEG, PNG, BMP)")
+        raise HTTPException(400, "Upload an image file (JPEG, PNG, BMP)")
 
-    # Read and preprocess image
     try:
-        contents = await file.read()
-        image = Image.open(io.BytesIO(contents))
+        image = Image.open(io.BytesIO(await file.read()))
     except Exception:
         raise HTTPException(400, "Could not read the uploaded image")
 
-    # Run classification
     result = classify_image(model, image)
 
-    # Generate Gemini report (only for HIGH and MEDIUM confidence)
     if result["triage_level"] != "LOW_CONFIDENCE":
         report = await generate_report(
-            result["predicted_class"],
-            result["confidence"],
-            result["risk_level"],
-            result["triage_level"],
-        )
+            result["predicted_class"], result["confidence"],
+            result["risk_level"], result["triage_level"])
     else:
-        report = (
-            "The model's confidence is below 75% for this image. "
-            "We recommend re-uploading a clearer image or consulting "
-            "a healthcare professional for manual screening."
-        )
+        report = ("Confidence below 75%. Please re-upload a clearer image "
+                  "or consult a healthcare professional.")
 
-    # Save to database
     session = Session()
     try:
         record = ScreeningRecord(
@@ -409,58 +368,34 @@ async def predict(file: UploadFile = File(...)):
             triage_level=result["triage_level"],
             category=result["category"],
             probabilities=json.dumps(result["probabilities"]),
-            gemini_report=report,
-        )
+            gemini_report=report)
         session.add(record)
         session.commit()
         record_id = record.id
     finally:
         session.close()
 
-    return {
-        "id": record_id,
-        "predicted_class": result["predicted_class"],
-        "confidence": result["confidence"],
-        "category": result["category"],
-        "risk_level": result["risk_level"],
-        "risk_score": result["risk_score"],
-        "triage_level": result["triage_level"],
-        "triage_action": result["triage_action"],
-        "probabilities": result["probabilities"],
-        "follow_up": result["follow_up"],
-        "report": report,
-    }
+    return {**result, "id": record_id, "report": report}
 
 
 @app.get("/api/history")
 async def history(limit: int = 20):
-    """Return recent screening records."""
     session = Session()
     try:
-        records = (
-            session.query(ScreeningRecord)
-            .order_by(ScreeningRecord.timestamp.desc())
-            .limit(limit)
-            .all()
-        )
-        return [
-            {
-                "id": r.id,
-                "predicted_class": r.predicted_class,
-                "confidence": r.confidence,
-                "risk_level": r.risk_level,
-                "triage_level": r.triage_level,
-                "category": r.category,
-                "report": r.gemini_report,
-                "timestamp": r.timestamp.isoformat(),
-            }
-            for r in records
-        ]
+        records = (session.query(ScreeningRecord)
+                   .order_by(ScreeningRecord.timestamp.desc())
+                   .limit(limit).all())
+        return [{
+            "id": r.id, "predicted_class": r.predicted_class,
+            "confidence": r.confidence, "risk_level": r.risk_level,
+            "triage_level": r.triage_level, "category": r.category,
+            "report": r.gemini_report,
+            "timestamp": r.timestamp.isoformat(),
+        } for r in records]
     finally:
         session.close()
 
 
-# ── Run directly ──────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
